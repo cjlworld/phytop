@@ -1,0 +1,12 @@
+[package]
+name = "phytop"
+version = "0.1.0"
+edition = "2021"
+description = "Show physical memory usage per application, including ZRAM and GPU/GTT"
+license = "LicenseRef-MITNC-1.0"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
