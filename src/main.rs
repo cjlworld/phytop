@@ -1,8 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fmt::Write as FmtWrite;
 use std::fs;
 use std::io::{self, Write as IoWrite};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -56,6 +57,7 @@ struct ProcInfo {
     comm: String,
     exe: Option<String>,
     rss: u64,
+    flatpak_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -118,6 +120,88 @@ struct Sample {
 struct GpuClient {
     bytes: u64,
     cgroup: String,
+}
+
+#[derive(Clone, Debug)]
+struct IdentityChoice {
+    rank: u8,
+    key: String,
+    label: String,
+}
+
+#[derive(Clone, Debug)]
+struct AppIdentity {
+    tokens: Vec<String>,
+    choices: Vec<IdentityChoice>,
+}
+
+impl AppIdentity {
+    fn best(&self) -> &IdentityChoice {
+        self.choices
+            .iter()
+            .min_by(|a, b| identity_cmp(a, b))
+            .expect("cgroup identity must have at least one choice")
+    }
+}
+
+fn identity_cmp(a: &IdentityChoice, b: &IdentityChoice) -> std::cmp::Ordering {
+    a.rank.cmp(&b.rank).then_with(|| a.key.cmp(&b.key))
+}
+
+#[derive(Clone)]
+struct PathIdentity {
+    token: String,
+    choice: IdentityChoice,
+}
+
+struct CgroupEntry {
+    path: String,
+    current: u64,
+    swap: u64,
+    anon: u64,
+    file: u64,
+    kernel: u64,
+    identity: AppIdentity,
+}
+
+#[derive(Clone, Default)]
+struct UnitMeta {
+    source_path: Option<String>,
+}
+
+struct IdentityResolver {
+    docker_names: HashMap<String, String>,
+    unit_roots: Vec<PathBuf>,
+    unit_cache: HashMap<String, Option<UnitMeta>>,
+    desktop_cache: HashMap<PathBuf, Option<String>>,
+    dir_cache: HashMap<PathBuf, bool>,
+}
+
+struct UnionFind {
+    parent: Vec<usize>,
+}
+
+impl UnionFind {
+    fn new(len: usize) -> Self {
+        Self {
+            parent: (0..len).collect(),
+        }
+    }
+
+    fn find(&mut self, index: usize) -> usize {
+        if self.parent[index] != index {
+            self.parent[index] = self.find(self.parent[index]);
+        }
+        self.parent[index]
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let root_a = self.find(a);
+        let root_b = self.find(b);
+        if root_a != root_b {
+            self.parent[root_b] = root_a;
+        }
+    }
 }
 
 fn main() {
@@ -291,10 +375,10 @@ fn collect_sample(opts: &Options) -> Result<Sample, String> {
     let info = read_meminfo()?;
     let snapshot = collect_process_snapshot();
     let docker_names = discover_docker_names();
+    let mut resolver = IdentityResolver::new(docker_names);
     let leaf_paths = collect_leaf_cgroups(Path::new(CGROUP_ROOT));
 
-    let mut apps: HashMap<String, AppRow> = HashMap::new();
-    let mut group_cache: HashMap<String, (String, String)> = HashMap::new();
+    let mut entries: Vec<CgroupEntry> = Vec::new();
     let mut leaf_ram_total = 0u64;
     let mut cgroup_swap_total = 0u64;
 
@@ -312,25 +396,110 @@ fn collect_sample(opts: &Options) -> Result<Sample, String> {
             .get(&cg_path)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let (key, name) = if opts.by_cgroup {
-            (format!("cgroup:{cg_path}"), decode_systemd(&cg_path))
+        let identity = if opts.by_cgroup {
+            resolver.raw_cgroup_identity(&cg_path)
         } else {
-            classify_cgroup(&cg_path, procs, &docker_names)
+            resolver.resolve_cgroup(&cg_path, procs)
         };
-        group_cache.insert(cg_path.clone(), (key.clone(), name.clone()));
-
-        let app = apps
-            .entry(key.clone())
-            .or_insert_with(|| AppRow::new(key, name));
-        app.ram += current;
-        app.anon += anon;
-        app.cache += file;
-        app.kernel += kernel;
-        app.swap += swap;
-        app.cgroups += 1;
+        entries.push(CgroupEntry {
+            path: cg_path,
+            current,
+            swap,
+            anon,
+            file,
+            kernel,
+            identity,
+        });
 
         leaf_ram_total += current;
         cgroup_swap_total += swap;
+    }
+
+    let mut gpu_by_cgroup: HashMap<String, u64> = HashMap::new();
+    if opts.gpu {
+        for (cg_path, bytes) in collect_gpu_clients(&snapshot) {
+            *gpu_by_cgroup.entry(cg_path).or_default() += bytes;
+        }
+    }
+
+    if !gpu_by_cgroup.is_empty() {
+        let existing: HashSet<String> = entries.iter().map(|e| e.path.clone()).collect();
+        let mut extra: Vec<String> = gpu_by_cgroup
+            .keys()
+            .filter(|path| !existing.contains(*path))
+            .cloned()
+            .collect();
+        extra.sort();
+        for cg_path in extra {
+            let procs = snapshot
+                .by_cgroup
+                .get(&cg_path)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let identity = if opts.by_cgroup {
+                resolver.raw_cgroup_identity(&cg_path)
+            } else {
+                resolver.resolve_cgroup(&cg_path, procs)
+            };
+            entries.push(CgroupEntry {
+                path: cg_path,
+                current: 0,
+                swap: 0,
+                anon: 0,
+                file: 0,
+                kernel: 0,
+                identity,
+            });
+        }
+    }
+
+    let mut union_find = UnionFind::new(entries.len());
+    if !opts.by_cgroup {
+        let mut token_owner: HashMap<String, usize> = HashMap::new();
+        for (index, entry) in entries.iter().enumerate() {
+            for token in &entry.identity.tokens {
+                if let Some(previous) = token_owner.get(token) {
+                    union_find.union(index, *previous);
+                } else {
+                    token_owner.insert(token.clone(), index);
+                }
+            }
+        }
+    }
+
+    let mut root_choice: HashMap<usize, IdentityChoice> = HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let root = union_find.find(index);
+        let candidate = entry.identity.best();
+        match root_choice.get(&root) {
+            Some(current) if identity_cmp(candidate, current).is_ge() => {}
+            _ => {
+                root_choice.insert(root, candidate.clone());
+            }
+        }
+    }
+
+    let mut root_rows: HashMap<usize, AppRow> = HashMap::new();
+    let mut gpu_attributed_total = 0u64;
+    for (index, entry) in entries.into_iter().enumerate() {
+        let root = union_find.find(index);
+        let choice = root_choice
+            .get(&root)
+            .cloned()
+            .ok_or_else(|| "missing grouped application identity".to_string())?;
+        let app = root_rows
+            .entry(root)
+            .or_insert_with(|| AppRow::new(choice.key, choice.label));
+        app.ram += entry.current;
+        app.anon += entry.anon;
+        app.cache += entry.file;
+        app.kernel += entry.kernel;
+        app.swap += entry.swap;
+        app.cgroups += 1;
+        if let Some(&bytes) = gpu_by_cgroup.get(&entry.path) {
+            app.gpu += bytes;
+            gpu_attributed_total += bytes;
+        }
     }
 
     let (zram_physical_total, _zram_logical_original) = read_zram_stats();
@@ -341,34 +510,7 @@ fn collect_sample(opts: &Options) -> Result<Sample, String> {
         0.0
     };
 
-    let mut gpu_attributed_total = 0u64;
-    if opts.gpu {
-        for (cg_path, bytes) in collect_gpu_clients(&snapshot) {
-            let (key, name) = if let Some(existing) = group_cache.get(&cg_path) {
-                existing.clone()
-            } else {
-                let procs = snapshot
-                    .by_cgroup
-                    .get(&cg_path)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let pair = if opts.by_cgroup {
-                    (format!("cgroup:{cg_path}"), decode_systemd(&cg_path))
-                } else {
-                    classify_cgroup(&cg_path, procs, &docker_names)
-                };
-                group_cache.insert(cg_path.clone(), pair.clone());
-                pair
-            };
-            let app = apps
-                .entry(key.clone())
-                .or_insert_with(|| AppRow::new(key, name));
-            app.gpu += bytes;
-            gpu_attributed_total += bytes;
-        }
-    }
-
-    let mut rows: Vec<AppRow> = apps.into_values().collect();
+    let mut rows: Vec<AppRow> = root_rows.into_values().collect();
     for row in &mut rows {
         row.zram = (row.swap as f64 * zram_factor).round() as u64;
         row.total = row.ram + row.zram + row.gpu;
@@ -491,13 +633,19 @@ fn collect_process_snapshot() -> ProcSnapshot {
                 .to_string()
         });
         let rss = read_proc_rss(&proc_dir);
+        let flatpak_id = read_flatpak_id(&proc_dir);
 
         snapshot.pid_cgroup.insert(pid, cg_path.clone());
         snapshot
             .by_cgroup
             .entry(cg_path)
             .or_default()
-            .push(ProcInfo { comm, exe, rss });
+            .push(ProcInfo {
+                comm,
+                exe,
+                rss,
+                flatpak_id,
+            });
     }
 
     snapshot
@@ -534,6 +682,31 @@ fn read_proc_rss(proc_dir: &Path) -> u64 {
         }
     }
     0
+}
+
+fn read_flatpak_id(proc_dir: &Path) -> Option<String> {
+    let text = fs::read_to_string(proc_dir.join("root/.flatpak-info")).ok()?;
+    let mut in_application = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_application = line == "[Application]";
+            continue;
+        }
+        if !in_application {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() == "name" {
+            let id = value.trim();
+            if is_ascii_identifier(id) {
+                return Some(id.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn collect_leaf_cgroups(root: &Path) -> Vec<String> {
@@ -786,93 +959,832 @@ fn parse_size_bytes(raw: &str) -> u64 {
     (value * multiplier).round() as u64
 }
 
-fn classify_cgroup(
-    cg_path: &str,
-    procs: &[ProcInfo],
-    docker_names: &HashMap<String, String>,
-) -> (String, String) {
-    if let Some(id) = docker_id_from_path(cg_path) {
-        if let Some(name) = lookup_docker_name(docker_names, &id) {
-            return (format!("container:{name}"), name.to_string());
-        }
-        let short = &id[..id.len().min(12)];
-        return (format!("container:{short}"), format!("container {short}"));
-    }
-
-    if procs.is_empty() {
-        return (
-            "cgroup:unattributed".to_string(),
-            "unattributed cgroup".to_string(),
-        );
-    }
-
-    let decoded = decode_systemd(cg_path);
-    let lower_path = decoded.to_lowercase();
-    let blob = process_blob(procs);
-
-    if lower_path.contains("org.chromium.chromium-") || lower_path.contains("com.google.chrome-") {
-        if let Some(known) = identify_known_app(&blob) {
-            return (known.0.to_string(), known.1.to_string());
+impl IdentityResolver {
+    fn new(docker_names: HashMap<String, String>) -> Self {
+        Self {
+            docker_names,
+            unit_roots: collect_unit_roots(),
+            unit_cache: HashMap::new(),
+            desktop_cache: HashMap::new(),
+            dir_cache: HashMap::new(),
         }
     }
 
-    if lower_path.contains("app-chatgpt") || lower_path.contains("chatgpt") {
-        return ("chatgpt".to_string(), "ChatGPT / Codex".to_string());
+    fn raw_cgroup_identity(&self, cg_path: &str) -> AppIdentity {
+        AppIdentity {
+            tokens: Vec::new(),
+            choices: vec![IdentityChoice {
+                rank: 0,
+                key: format!("cgroup:{cg_path}"),
+                label: cg_path.to_string(),
+            }],
+        }
     }
-    if lower_path.contains("app-wechat") || lower_path.contains("wechat") {
-        return ("wechat".to_string(), "WeChat".to_string());
+
+    fn resolve_cgroup(&mut self, cg_path: &str, procs: &[ProcInfo]) -> AppIdentity {
+        if let Some(id) = docker_id_from_path(cg_path) {
+            let short = &id[..id.len().min(12)];
+            let name = lookup_docker_name(&self.docker_names, &id).and_then(clean_ascii_label);
+            let (key, label) = if let Some(name) = name {
+                (format!("container:{}", slugify(&name)), name)
+            } else {
+                (
+                    format!("container:{}", short.to_ascii_lowercase()),
+                    format!("container {short}"),
+                )
+            };
+            return AppIdentity {
+                tokens: vec![format!("container:{}", id.to_ascii_lowercase())],
+                choices: vec![IdentityChoice {
+                    rank: 0,
+                    key,
+                    label,
+                }],
+            };
+        }
+
+        let mut tokens = Vec::new();
+        let mut choices = Vec::new();
+
+        for raw_unit in cgroup_identity_units(cg_path) {
+            if let Some(meta) = self.unit_meta(&raw_unit) {
+                if let Some(source_path) = meta.source_path {
+                    if let Some(desktop_id) = desktop_id_from_path(&source_path) {
+                        let token = format!("desktop:{}", desktop_id.to_ascii_lowercase());
+                        if !tokens.contains(&token) {
+                            tokens.push(token.clone());
+                        }
+                        let label = self.desktop_label(&source_path, &desktop_id);
+                        choices.push(IdentityChoice {
+                            rank: 2,
+                            key: token,
+                            label,
+                        });
+                    }
+                }
+            }
+
+            if let Some(base) = normalized_unit_base(&raw_unit) {
+                if let Some(slug) = ascii_slug(&base) {
+                    let token = format!("unit:{slug}");
+                    if !tokens.contains(&token) {
+                        tokens.push(token.clone());
+                    }
+                    choices.push(IdentityChoice {
+                        rank: 4,
+                        key: token,
+                        label: humanize_identifier(&base),
+                    });
+                }
+            }
+        }
+
+        if let Some(path_identity) = self.dominant_path_identity(procs) {
+            if !tokens.contains(&path_identity.token) {
+                tokens.push(path_identity.token.clone());
+            }
+            choices.push(path_identity.choice);
+        }
+
+        if choices.is_empty() {
+            let (rank, label) = if procs.is_empty() {
+                (
+                    9,
+                    cgroup_fallback_label(cg_path)
+                        .unwrap_or_else(|| "unattributed cgroup".to_string()),
+                )
+            } else {
+                (5, fallback_process_label(procs))
+            };
+            choices.push(IdentityChoice {
+                rank,
+                key: format!("cgroup:{cg_path}"),
+                label,
+            });
+        }
+
+        AppIdentity { tokens, choices }
     }
-    if lower_path.contains("app-google-chrome")
-        || lower_path.contains("google-chrome")
-        || lower_path.contains("com.google.chrome")
+
+    fn unit_meta(&mut self, raw_unit: &str) -> Option<UnitMeta> {
+        if let Some(cached) = self.unit_cache.get(raw_unit) {
+            return cached.clone();
+        }
+
+        let mut found = None;
+        for root in &self.unit_roots {
+            let path = root.join(raw_unit);
+            if path.is_file() {
+                found = Some(parse_unit_meta(&path));
+                break;
+            }
+        }
+        self.unit_cache.insert(raw_unit.to_string(), found.clone());
+        found
+    }
+
+    fn desktop_label(&mut self, source_path: &str, desktop_id: &str) -> String {
+        let path = PathBuf::from(source_path);
+        if let Some(cached) = self.desktop_cache.get(&path) {
+            return cached
+                .clone()
+                .unwrap_or_else(|| humanize_identifier(desktop_id));
+        }
+
+        let name = fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| parse_desktop_name(&text));
+        self.desktop_cache.insert(path, name.clone());
+        name.unwrap_or_else(|| humanize_identifier(desktop_id))
+    }
+
+    fn dominant_path_identity(&mut self, procs: &[ProcInfo]) -> Option<PathIdentity> {
+        let mut weights: BTreeMap<String, (u64, PathIdentity)> = BTreeMap::new();
+
+        for proc_info in procs {
+            let identity = if let Some(flatpak_id) = &proc_info.flatpak_id {
+                Some(packaging_identity("flatpak", flatpak_id, 1))
+            } else if let Some(exe) = &proc_info.exe {
+                self.path_identity_for_exe(exe)
+            } else {
+                None
+            };
+            let Some(identity) = identity else {
+                continue;
+            };
+            let weight = proc_info.rss.max(1);
+            let entry = weights
+                .entry(identity.token.clone())
+                .or_insert_with(|| (0, identity.clone()));
+            entry.0 = entry.0.saturating_add(weight);
+            if identity_cmp(&identity.choice, &entry.1.choice).is_lt() {
+                entry.1 = identity;
+            }
+        }
+
+        weights
+            .into_values()
+            .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.token.cmp(&a.1.token)))
+            .map(|(_, identity)| identity)
+    }
+
+    fn path_identity_for_exe(&mut self, exe: &str) -> Option<PathIdentity> {
+        let path = Path::new(exe);
+
+        if let Some(id) = flatpak_id_from_path(path) {
+            return Some(packaging_identity("flatpak", &id, 1));
+        }
+        if let Some(name) = snap_name_from_path(path) {
+            return Some(packaging_identity("snap", &name, 1));
+        }
+        if let Some(root) = appimage_root(path) {
+            let label = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(humanize_identifier)
+                .unwrap_or_else(|| "AppImage".to_string());
+            let token = format!("appimage:{}", root.to_string_lossy());
+            return Some(PathIdentity {
+                token: token.clone(),
+                choice: IdentityChoice {
+                    rank: 3,
+                    key: token,
+                    label,
+                },
+            });
+        }
+        if let Some((root, package)) = node_modules_package_root(path) {
+            let label = humanize_identifier(&package);
+            let token = format!("package:{}", root.to_string_lossy());
+            return Some(PathIdentity {
+                token: token.clone(),
+                choice: IdentityChoice {
+                    rank: 3,
+                    key: token,
+                    label,
+                },
+            });
+        }
+
+        for base in ["/opt", "/usr/lib", "/usr/lib64", "/usr/libexec", "/srv"] {
+            if let Some(root) = self.app_root_under(path, Path::new(base)) {
+                let label = root
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(humanize_identifier)
+                    .unwrap_or_else(|| "application".to_string());
+                let token = format!("app-root:{}", root.to_string_lossy());
+                return Some(PathIdentity {
+                    token: token.clone(),
+                    choice: IdentityChoice {
+                        rank: 3,
+                        key: token,
+                        label,
+                    },
+                });
+            }
+        }
+
+        if let Some(root) = self.local_share_app_root(path) {
+            let label = root
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(humanize_identifier)
+                .unwrap_or_else(|| "application".to_string());
+            let token = format!("app-root:{}", root.to_string_lossy());
+            return Some(PathIdentity {
+                token: token.clone(),
+                choice: IdentityChoice {
+                    rank: 3,
+                    key: token,
+                    label,
+                },
+            });
+        }
+
+        None
+    }
+
+    fn app_root_under(&mut self, path: &Path, base: &Path) -> Option<PathBuf> {
+        if !path.starts_with(base) || path == base {
+            return None;
+        }
+
+        let mut ancestors = Vec::new();
+        let mut current = path.parent();
+        while let Some(dir) = current {
+            if dir == base || !dir.starts_with(base) {
+                break;
+            }
+            ancestors.push(dir.to_path_buf());
+            current = dir.parent();
+        }
+        ancestors.reverse();
+        let first = ancestors.first()?;
+        let first_rel = first.strip_prefix(base).ok()?;
+        let first_component = first_rel.components().next()?.as_os_str();
+        if is_generic_runtime_component(&first_component.to_string_lossy()) {
+            return None;
+        }
+
+        ancestors
+            .into_iter()
+            .find(|candidate| self.looks_like_app_root(candidate))
+    }
+
+    fn local_share_app_root(&mut self, path: &Path) -> Option<PathBuf> {
+        let components: Vec<_> = path.components().collect();
+        for index in 0..components.len().saturating_sub(2) {
+            if components[index].as_os_str() != ".local"
+                || components[index + 1].as_os_str() != "share"
+            {
+                continue;
+            }
+            let app_name = components[index + 2].as_os_str().to_str()?;
+            if is_generic_local_share_dir(app_name) {
+                continue;
+            }
+            let mut root = PathBuf::new();
+            for component in &components[..=index + 2] {
+                root.push(component.as_os_str());
+            }
+            if self.looks_like_app_root(&root) {
+                return Some(root);
+            }
+        }
+        None
+    }
+
+    fn looks_like_app_root(&mut self, dir: &Path) -> bool {
+        if let Some(cached) = self.dir_cache.get(dir) {
+            return *cached;
+        }
+
+        let mut result = false;
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str == "AppRun" || name_str == ".DirIcon" || name_str.ends_with(".desktop")
+                {
+                    result = true;
+                    break;
+                }
+                if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false)
+                    && matches!(
+                        name_str.as_ref(),
+                        "bin" | "sbin" | "resources" | "share" | "lib" | "lib64" | "plugins"
+                    )
+                {
+                    result = true;
+                    break;
+                }
+                if let Ok(metadata) = entry.metadata() {
+                    if metadata.is_file() && metadata.permissions().mode() & 0o111 != 0 {
+                        result = true;
+                        break;
+                    }
+                }
+            }
+        }
+        self.dir_cache.insert(dir.to_path_buf(), result);
+        result
+    }
+}
+
+fn collect_unit_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(xdg_config) = env::var("XDG_CONFIG_HOME") {
+        push_existing_dir(&mut roots, PathBuf::from(xdg_config).join("systemd/user"));
+    }
+    if let Ok(home) = env::var("HOME") {
+        push_existing_dir(&mut roots, PathBuf::from(home).join(".config/systemd/user"));
+    }
+    if let Ok(entries) = fs::read_dir("/run/user") {
+        for entry in entries.flatten() {
+            let user_dir = entry.path();
+            if !user_dir.is_dir() {
+                continue;
+            }
+            for subdir in [
+                "systemd/transient",
+                "systemd/generator",
+                "systemd/generator.late",
+                "systemd/user",
+            ] {
+                push_existing_dir(&mut roots, user_dir.join(subdir));
+            }
+        }
+    }
+    for path in [
+        "/run/systemd/transient",
+        "/run/systemd/system",
+        "/run/systemd/generator",
+        "/run/systemd/generator.late",
+        "/etc/systemd/user",
+        "/etc/systemd/system",
+        "/usr/lib/systemd/user",
+        "/usr/lib/systemd/system",
+    ] {
+        push_existing_dir(&mut roots, PathBuf::from(path));
+    }
+    roots
+}
+
+fn push_existing_dir(roots: &mut Vec<PathBuf>, path: PathBuf) {
+    if path.is_dir() && !roots.contains(&path) {
+        roots.push(path);
+    }
+}
+
+fn cgroup_identity_units(cg_path: &str) -> Vec<String> {
+    let components: Vec<&str> = cg_path.split('/').filter(|s| !s.is_empty()).collect();
+    let mut units = Vec::new();
+    for component in components.iter().rev() {
+        let decoded = decode_systemd(component);
+        let lower = decoded.to_ascii_lowercase();
+        if !(lower.ends_with(".service") || lower.ends_with(".scope") || lower.ends_with(".socket"))
+        {
+            continue;
+        }
+        if matches!(lower.as_str(), "main.scope" | "init.scope") {
+            continue;
+        }
+
+        let is_app = lower.starts_with("app-");
+        if units.is_empty() {
+            units.push((*component).to_string());
+            if is_app {
+                break;
+            }
+        } else if is_app {
+            if normalized_unit_base(component).is_some() {
+                units.push((*component).to_string());
+            }
+            break;
+        }
+    }
+    units
+}
+
+fn parse_unit_meta(path: &Path) -> UnitMeta {
+    let mut meta = UnitMeta::default();
+    let Ok(text) = fs::read_to_string(path) else {
+        return meta;
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix("SourcePath=") {
+            let value = value.trim().trim_matches('"');
+            if !value.is_empty() {
+                meta.source_path = Some(value.to_string());
+            }
+        }
+    }
+    meta
+}
+
+fn normalized_unit_base(raw_unit: &str) -> Option<String> {
+    let mut base = decode_systemd(raw_unit);
+    for suffix in [".service", ".scope", ".socket", ".target", ".mount"] {
+        if base.ends_with(suffix) {
+            base.truncate(base.len() - suffix.len());
+        }
+    }
+
+    let is_app = base.starts_with("app-");
+    if is_app {
+        base = base["app-".len()..].to_string();
+    }
+    if let Some(index) = base.find('@') {
+        base.truncate(index);
+    }
+    if let Some(stripped) = strip_hex_instance_suffix(&base) {
+        base = stripped.to_string();
+    }
+    if let Some(stripped) = strip_numeric_suffix(&base) {
+        base = stripped.to_string();
+    }
+    let base = base
+        .trim_matches(|ch: char| !ch.is_ascii_alphanumeric())
+        .to_string();
+    if base.is_empty() || slugify(&base) == "unknown" {
+        return None;
+    }
+    if is_app && is_generic_app_unit_base(&base) {
+        return None;
+    }
+    if matches!(
+        base.to_ascii_lowercase().as_str(),
+        "main" | "init" | "user" | "system" | "session" | "app" | "apps" | "background"
+    ) {
+        return None;
+    }
+    Some(base)
+}
+
+fn strip_hex_instance_suffix(value: &str) -> Option<&str> {
+    let index = value.rfind('.')?;
+    let suffix = &value[index + 1..];
+    if suffix.len() >= 12 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        let prefix = &value[..index];
+        if prefix.contains('.') {
+            return Some(prefix);
+        }
+    }
+    None
+}
+
+fn is_generic_app_unit_base(base: &str) -> bool {
+    let lower = base.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "org.chromium.chromium" | "chromium" | "electron" | "electron-scoped" | "main" | "init"
+    ) || lower.starts_with("run-")
+}
+
+fn desktop_id_from_path(source_path: &str) -> Option<String> {
+    let path = Path::new(source_path);
+    if !path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.eq_ignore_ascii_case("desktop"))
+        .unwrap_or(false)
     {
-        return ("chrome".to_string(), "Google Chrome".to_string());
+        return None;
     }
-    if lower_path.contains("ghostty") {
-        return ("ghostty".to_string(), "Ghostty".to_string());
+    let stem = path.file_stem()?.to_str()?;
+    if is_ascii_identifier(stem) {
+        Some(stem.to_string())
+    } else {
+        None
     }
-    if lower_path.contains("plasma-plasmashell") {
-        return ("plasma-shell".to_string(), "Plasma Shell".to_string());
-    }
-    if lower_path.contains("plasma-kwin_wayland") {
-        return ("plasma-wayland".to_string(), "Plasma / Wayland".to_string());
-    }
-    if lower_path.contains("plasma-systemmonitor") || lower_path.contains("plasma-system-monitor") {
-        return (
-            "plasma-system-monitor".to_string(),
-            "Plasma System Monitor".to_string(),
-        );
-    }
-    if lower_path.contains("com.tarocub.host") {
-        return ("tarocub".to_string(), "Tarocub".to_string());
-    }
-    if lower_path.contains("org.kde.dolphin") {
-        return ("dolphin".to_string(), "Dolphin".to_string());
-    }
-    if lower_path.contains("transmission") {
-        return ("transmission".to_string(), "Transmission".to_string());
-    }
-    if lower_path.contains("systemd-journald") {
-        return ("journald".to_string(), "journald".to_string());
-    }
-    if lower_path.contains("docker.service") || lower_path.contains("containerd.service") {
-        return (
-            "docker-runtime".to_string(),
-            "Docker / containerd".to_string(),
-        );
-    }
-    if lower_path.contains("sing-box") {
-        return ("sing-box".to_string(), "sing-box".to_string());
-    }
-    if lower_path.contains("tailscaled") {
-        return ("tailscaled".to_string(), "tailscaled".to_string());
+}
+
+fn parse_desktop_name(text: &str) -> Option<String> {
+    let mut section = String::new();
+    let mut name_en_us = None;
+    let mut name_en = None;
+    let mut name_default = None;
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line[1..line.len() - 1].to_string();
+            continue;
+        }
+        if section != "Desktop Entry" {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let Some(label) = clean_ascii_label(value) else {
+            continue;
+        };
+        match key.trim() {
+            "Name[en_US]" => name_en_us = Some(label),
+            "Name[en]" => name_en = Some(label),
+            "Name" => name_default = Some(label),
+            _ => {}
+        }
     }
 
-    if let Some(known) = identify_known_app(&blob) {
-        return (known.0.to_string(), known.1.to_string());
+    name_en_us.or(name_en).or(name_default)
+}
+
+fn clean_ascii_label(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || !trimmed.is_ascii()
+        || !trimmed.chars().any(|ch| ch.is_ascii_alphanumeric())
+        || !trimmed.chars().all(|ch| (' '..='~').contains(&ch))
+    {
+        return None;
+    }
+    Some(trimmed.chars().take(80).collect())
+}
+
+fn cgroup_fallback_label(cg_path: &str) -> Option<String> {
+    let leaf = cg_path.rsplit('/').find(|part| !part.is_empty())?;
+    let decoded = decode_systemd(leaf);
+    let mut base = decoded.as_str();
+    for suffix in [
+        ".service", ".scope", ".socket", ".slice", ".mount", ".target", ".swap",
+    ] {
+        if let Some(stripped) = base.strip_suffix(suffix) {
+            base = stripped;
+            break;
+        }
+    }
+    if let Some(stripped) = base.strip_prefix("app-") {
+        base = stripped;
+    }
+    let lower = base.to_ascii_lowercase();
+    if lower.is_empty()
+        || lower.starts_with("user@")
+        || lower.starts_with("user-")
+        || matches!(
+            lower.as_str(),
+            "main" | "init" | "user" | "system" | "session" | "app" | "apps" | "background"
+        )
+    {
+        return None;
+    }
+    let label = humanize_identifier(base);
+    if label == "Unknown" {
+        None
+    } else {
+        Some(label)
+    }
+}
+
+fn is_ascii_identifier(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-' | '@'))
+        && value.chars().any(|ch| ch.is_ascii_alphanumeric())
+}
+
+fn ascii_slug(value: &str) -> Option<String> {
+    let slug = slugify(value);
+    if slug == "unknown" {
+        None
+    } else {
+        Some(slug)
+    }
+}
+
+fn humanize_identifier(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|ch| ch.is_ascii_graphic() || *ch == ' ')
+        .collect();
+    let trimmed = cleaned.trim_matches(|ch: char| !ch.is_ascii_alphanumeric());
+    if trimmed.is_empty() {
+        return "Unknown".to_string();
     }
 
-    generic_group_from_path(&decoded, procs)
+    let parts: Vec<&str> = trimmed.split('.').filter(|part| !part.is_empty()).collect();
+    let mut base = trimmed;
+    if parts.len() >= 3 {
+        let last = parts[parts.len() - 1];
+        if is_generic_identifier_segment(last) {
+            let previous = parts[parts.len() - 2];
+            if previous.len() >= 3 && !is_generic_identifier_segment(previous) {
+                base = previous;
+            }
+        } else if last.len() >= 3 {
+            base = last;
+        }
+    }
+
+    let words: Vec<String> = base
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .map(capitalize_word)
+        .collect();
+    if words.is_empty() {
+        "Unknown".to_string()
+    } else {
+        words.join(" ")
+    }
+}
+
+fn is_generic_identifier_segment(segment: &str) -> bool {
+    matches!(
+        segment.to_ascii_lowercase().as_str(),
+        "app"
+            | "apps"
+            | "client"
+            | "desktop"
+            | "host"
+            | "server"
+            | "service"
+            | "launcher"
+            | "runtime"
+            | "helper"
+            | "agent"
+            | "bin"
+            | "electron"
+    )
+}
+
+fn capitalize_word(word: &str) -> String {
+    if word.chars().any(|ch| ch.is_ascii_uppercase()) {
+        return word.to_string();
+    }
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+fn packaging_identity(kind: &str, id: &str, rank: u8) -> PathIdentity {
+    let lower = id.to_ascii_lowercase();
+    let token = format!("{kind}:{lower}");
+    PathIdentity {
+        token: token.clone(),
+        choice: IdentityChoice {
+            rank,
+            key: token,
+            label: humanize_identifier(id),
+        },
+    }
+}
+
+fn flatpak_id_from_path(path: &Path) -> Option<String> {
+    let text = path.to_string_lossy();
+    let parts: Vec<&str> = text.split('/').filter(|part| !part.is_empty()).collect();
+    for window in parts.windows(3) {
+        if window[0] == "flatpak" && window[1] == "app" && is_ascii_identifier(window[2]) {
+            return Some(window[2].to_string());
+        }
+    }
+    None
+}
+
+fn snap_name_from_path(path: &Path) -> Option<String> {
+    let text = path.to_string_lossy();
+    let mut parts = text.split('/').filter(|part| !part.is_empty());
+    if parts.next()? != "snap" {
+        return None;
+    }
+    let name = parts.next()?;
+    if is_ascii_identifier(name) {
+        Some(name.to_string())
+    } else {
+        None
+    }
+}
+
+fn appimage_root(path: &Path) -> Option<PathBuf> {
+    let text = path.to_string_lossy();
+    let parts: Vec<&str> = text.split('/').filter(|part| !part.is_empty()).collect();
+    if parts.len() >= 3 && parts[0] == "tmp" && parts[1].starts_with(".mount_") {
+        return Some(PathBuf::from(format!("/tmp/{}", parts[1])));
+    }
+    None
+}
+
+fn node_modules_package_root(path: &Path) -> Option<(PathBuf, String)> {
+    let mut current = path.parent();
+    while let Some(dir) = current {
+        if dir.file_name().and_then(|name| name.to_str()) == Some("node_modules") {
+            let relative = path.strip_prefix(dir).ok()?;
+            let parts: Vec<String> = relative
+                .components()
+                .filter_map(|component| component.as_os_str().to_str().map(str::to_string))
+                .collect();
+            if let Some(first) = parts.first() {
+                if !first.starts_with('.') {
+                    if first.starts_with('@') {
+                        if let Some(second) = parts.get(1) {
+                            if is_ascii_identifier(first) && is_ascii_identifier(second) {
+                                let package = format!("{first}/{second}");
+                                let root = dir.join(first).join(second);
+                                return Some((root, package));
+                            }
+                        }
+                    } else if is_ascii_identifier(first) {
+                        return Some((dir.join(first), first.clone()));
+                    }
+                }
+            }
+        }
+        current = dir.parent();
+    }
+    None
+}
+
+fn is_generic_runtime_component(component: &str) -> bool {
+    let lower = component.to_ascii_lowercase();
+    lower.contains("linux-gnu")
+        || lower.starts_with("x86_64")
+        || lower.starts_with("aarch64")
+        || lower.starts_with("i386")
+        || lower.starts_with("python")
+        || lower.starts_with("perl")
+        || lower.starts_with("ruby")
+        || lower.starts_with("lua")
+        || lower.starts_with("node")
+        || lower.starts_with("qt")
+        || lower.starts_with("gtk-")
+        || lower.starts_with("gdk-")
+        || lower.starts_with("girepository")
+        || lower.starts_with("pipewire")
+        || lower.starts_with("pulse")
+        || lower.starts_with("alsa")
+        || lower.starts_with("rust")
+        || lower.starts_with("llvm")
+        || lower.starts_with("gcc")
+        || matches!(
+            lower.as_str(),
+            "jvm"
+                | "cmake"
+                | "pkgconfig"
+                | "systemd"
+                | "udev"
+                | "dbus-1.0"
+                | "ossl-modules"
+                | "krb5"
+                | "audit"
+                | "security"
+                | "firmware"
+                | "locale"
+                | "terminfo"
+                | "electron"
+        )
+}
+
+fn is_generic_local_share_dir(component: &str) -> bool {
+    matches!(
+        component.to_ascii_lowercase().as_str(),
+        "applications"
+            | "icons"
+            | "themes"
+            | "trash"
+            | "flatpak"
+            | "containers"
+            | "fonts"
+            | "mime"
+            | "recently-used.xbel"
+            | "pnpm"
+            | "uv"
+            | "pipx"
+            | "virtualenvs"
+            | "npm"
+            | "go"
+            | "cargo"
+            | "rustup"
+    )
+}
+
+fn fallback_process_label(procs: &[ProcInfo]) -> String {
+    if let Some(proc_info) = procs.iter().max_by(|a, b| {
+        a.rss
+            .cmp(&b.rss)
+            .then_with(|| a.comm.len().cmp(&b.comm.len()))
+    }) {
+        if let Some(exe) = &proc_info.exe {
+            if let Some(name) = Path::new(exe).file_name().and_then(|s| s.to_str()) {
+                let label = humanize_identifier(name);
+                if label != "Unknown" {
+                    return label;
+                }
+            }
+        }
+        if let Some(label) = clean_ascii_label(&proc_info.comm) {
+            let label = humanize_identifier(&label);
+            if label != "Unknown" {
+                return label;
+            }
+        }
+    }
+    "unattributed cgroup".to_string()
 }
 
 fn docker_id_from_path(cg_path: &str) -> Option<String> {
@@ -895,101 +1807,6 @@ fn lookup_docker_name<'a>(names: &'a HashMap<String, String>, id: &str) -> Optio
         .iter()
         .find(|(key, _)| key.starts_with(id) || id.starts_with(key.as_str()))
         .map(|(_, value)| value.as_str())
-}
-
-fn process_blob(procs: &[ProcInfo]) -> String {
-    let mut blob = String::new();
-    for proc_info in procs {
-        blob.push_str(&proc_info.comm.to_lowercase());
-        blob.push(' ');
-        if let Some(exe) = &proc_info.exe {
-            blob.push_str(&exe.to_lowercase());
-            blob.push(' ');
-        }
-    }
-    blob
-}
-
-fn identify_known_app(blob: &str) -> Option<(&'static str, &'static str)> {
-    if blob.contains("chatgpt") || blob.contains("codex") {
-        return Some(("chatgpt", "ChatGPT / Codex"));
-    }
-    if blob.contains("wechat")
-        || blob.contains("wxocr")
-        || blob.contains("wxutility")
-        || blob.contains("wxplayer")
-    {
-        return Some(("wechat", "WeChat"));
-    }
-    if blob.contains("chrome") {
-        return Some(("chrome", "Google Chrome"));
-    }
-    if blob.contains("ghostty") {
-        return Some(("ghostty", "Ghostty"));
-    }
-    None
-}
-
-fn generic_group_from_path(decoded_path: &str, procs: &[ProcInfo]) -> (String, String) {
-    let mut base = decoded_path.rsplit('/').next().unwrap_or("").to_string();
-    if let Some(rest) = base.strip_prefix("app-") {
-        base = rest.to_string();
-    }
-    if let Some(index) = base.find('@') {
-        base.truncate(index);
-    }
-    for suffix in [".service", ".scope", ".socket"] {
-        if base.ends_with(suffix) {
-            base.truncate(base.len() - suffix.len());
-        }
-    }
-
-    if base.is_empty() || base == "main" || base.starts_with("run-") {
-        if let Some(proc_info) = dominant_process(procs) {
-            let label = process_display_name(proc_info);
-            return (slugify(&label), label);
-        }
-    }
-
-    if let Some(stripped) = strip_numeric_suffix(&base) {
-        if !stripped.is_empty() {
-            base = stripped.to_string();
-        }
-    }
-    let label = base.replace('_', " ");
-    (slugify(&label), label)
-}
-
-fn dominant_process(procs: &[ProcInfo]) -> Option<&ProcInfo> {
-    procs.iter().max_by(|a, b| {
-        a.rss
-            .cmp(&b.rss)
-            .then_with(|| a.comm.len().cmp(&b.comm.len()))
-    })
-}
-
-fn process_display_name(proc_info: &ProcInfo) -> String {
-    let mut blob = proc_info.comm.to_lowercase();
-    if let Some(exe) = &proc_info.exe {
-        blob.push(' ');
-        blob.push_str(&exe.to_lowercase());
-    }
-    if let Some((_, name)) = identify_known_app(&blob) {
-        return name.to_string();
-    }
-    if let Some(exe) = &proc_info.exe {
-        if let Some(name) = Path::new(exe).file_name().and_then(|s| s.to_str()) {
-            let name = name.trim_end_matches(" (deleted)");
-            if !name.is_empty() {
-                return name.to_string();
-            }
-        }
-    }
-    if proc_info.comm.is_empty() {
-        "unknown".to_string()
-    } else {
-        proc_info.comm.clone()
-    }
 }
 
 fn strip_numeric_suffix(value: &str) -> Option<&str> {
@@ -1381,5 +2198,105 @@ mod tests {
             Some("org.kde.dolphin")
         );
         assert_eq!(strip_numeric_suffix("systemd-timesyncd"), None);
+    }
+
+    #[test]
+    fn parses_preferred_english_desktop_name() {
+        let text = "\
+[Desktop Entry]
+Name=微信
+Name[en]=WeChat
+Name[en_US]=WeChat Desktop
+";
+        assert_eq!(parse_desktop_name(text), Some("WeChat Desktop".to_string()));
+    }
+
+    #[test]
+    fn cleans_ascii_labels_only() {
+        assert_eq!(clean_ascii_label("  Telegram  "), Some("Telegram".into()));
+        assert_eq!(clean_ascii_label("微信"), None);
+        assert_eq!(clean_ascii_label("   "), None);
+    }
+
+    #[test]
+    fn recognizes_packaging_paths() {
+        assert_eq!(
+            flatpak_id_from_path(Path::new(
+                "/var/lib/flatpak/app/org.mozilla.firefox/current/active/files/lib/firefox/firefox"
+            )),
+            Some("org.mozilla.firefox".to_string())
+        );
+        assert_eq!(
+            snap_name_from_path(Path::new("/snap/firefox/1234/usr/lib/firefox/firefox")),
+            Some("firefox".to_string())
+        );
+        assert_eq!(
+            appimage_root(Path::new("/tmp/.mount_FirefoxAbc/usr/bin/firefox")),
+            Some(PathBuf::from("/tmp/.mount_FirefoxAbc"))
+        );
+    }
+
+    #[test]
+    fn extracts_scoped_node_package() {
+        let (root, package) = node_modules_package_root(Path::new(
+            "/home/user/app/node_modules/@scope/pkg/dist/index.js",
+        ))
+        .expect("package root");
+        assert_eq!(
+            root,
+            PathBuf::from("/home/user/app/node_modules/@scope/pkg")
+        );
+        assert_eq!(package, "@scope/pkg");
+    }
+
+    #[test]
+    fn normalizes_app_and_instance_units() {
+        assert_eq!(
+            normalized_unit_base("app-org.kde.dolphin-757070.scope"),
+            Some("org.kde.dolphin".to_string())
+        );
+        assert_eq!(
+            normalized_unit_base("com.tarocub.host.dff923252ba9f62b4429.service"),
+            Some("com.tarocub.host".to_string())
+        );
+        assert_eq!(
+            normalized_unit_base("app-org.chromium.chromium-12345.scope"),
+            None
+        );
+    }
+
+    #[test]
+    fn includes_parent_app_unit_for_nested_scope() {
+        let units = cgroup_identity_units(
+            "/user.slice/user-1000.slice/user@1000.service/app.slice/\
+             app-org.kde.dolphin-1027889.scope/tab(1027906).scope",
+        );
+        assert_eq!(
+            units,
+            vec![
+                "tab(1027906).scope".to_string(),
+                "app-org.kde.dolphin-1027889.scope".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn humanizes_identifiers_without_app_hardcoding() {
+        assert_eq!(humanize_identifier("com.tarocub.host"), "Tarocub");
+        assert_eq!(humanize_identifier("org.kde.dolphin"), "Dolphin");
+        assert_eq!(humanize_identifier("com.mitchellh.ghostty"), "Ghostty");
+        assert_eq!(
+            humanize_identifier("plasma-kwin_wayland"),
+            "Plasma Kwin Wayland"
+        );
+    }
+
+    #[test]
+    fn falls_back_to_readable_cgroup_leaf() {
+        assert_eq!(
+            cgroup_fallback_label("/dev-hugepages.mount"),
+            Some("Dev Hugepages".to_string())
+        );
+        assert_eq!(cgroup_fallback_label("/init.scope"), None);
     }
 }
